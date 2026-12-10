@@ -1,16 +1,18 @@
 /* Stem Sync · service worker: guarda o app para funcionar offline.
    Rede primeiro (com revalidação) para tudo do app, então atualizações chegam na hora;
    sem rede, usa a cópia guardada. As stems NÃO passam por aqui (ficam no IndexedDB). */
-const VERSION = "v2.0";
+const VERSION = "v2.1";
 const CACHE = "stem-sync-" + VERSION;
 const SHELL = [
   "./",
   "index.html",
-  "css/app.css?v=2.0",
-  "js/db.js?v=2.0",
-  "js/tags.js?v=2.0",
-  "js/engine.js?v=2.0",
-  "js/app.js?v=2.0",
+  "css/app.css?v=2.1",
+  "lib/fflate/fflate.min.js?v=2.1",
+  "js/db.js?v=2.1",
+  "js/zip.js?v=2.1",
+  "js/tags.js?v=2.1",
+  "js/engine.js?v=2.1",
+  "js/app.js?v=2.1",
   "js/stem-processor.js?v=" + VERSION,
   "manifest.webmanifest"
 ];

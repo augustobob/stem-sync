@@ -21,7 +21,8 @@
     loading: false,
     songId: null,
     songName: "",
-    songCreated: 0
+    songCreated: 0,
+    songExtra: {}
   };
   window.__state = state;
 
@@ -297,7 +298,7 @@
     list.innerHTML = "";
     $("songbar").hidden = !state.tracks.length;
     if (!state.tracks.length) {
-      list.innerHTML = '<p class="empty">Nenhuma faixa ainda. Use “Enviar stems” no topo, ou abra uma música salva no menu ☰.</p>';
+      list.innerHTML = '<p class="empty">Nenhuma faixa ainda. Use “Enviar stems” no topo (aceita um .zip com as faixas), ou abra uma música salva no menu ☰.</p>';
       drawMix();
       updateSongBar();
       return;
@@ -431,7 +432,9 @@
   }
 
   /* ---------- carregar ---------- */
+  let loadToken = 0;
   function setLoad(on, done, total, name) {
+    if (on) loadToken++;
     $("load").hidden = !on;
     drop.classList.toggle("busy", on);
     if (!on) { $("loadFill").style.width = "0%"; return; }
@@ -441,10 +444,12 @@
       ? "Decodificando " + (done + 1) + "/" + total + " · " + name
       : (done >= total ? "Pronto" : "Carregando " + done + "/" + total);
   }
-  function finishLoad(msg) {
+  function finishLoad(msg, hold) {
     $("loadText").textContent = msg;
     $("loadFill").style.width = "100%";
-    setTimeout(() => { setLoad(false); state.loading = false; }, 700);
+    state.loading = false;
+    const token = ++loadToken;
+    setTimeout(() => { if (token === loadToken) setLoad(false); }, hold || 700);
   }
 
   function isAudio(f) {
@@ -489,6 +494,12 @@
     if (state.loading) return;
     showError("");
     files = [...files];
+    // .zip: cada pasta de faixa vira uma música nova na biblioteca (nunca pergunta "juntar à música atual")
+    const zips = files.filter((f) => window.ZipImport && ZipImport.isZip(f));
+    if (zips.length) {
+      await importZips(zips, files.filter((f) => zips.indexOf(f) < 0));
+      return;
+    }
     const incoming = files.filter(isAudio);
     if (!incoming.length) { showError("Nenhum arquivo de áudio reconhecido."); return; }
     ensureCtx();
@@ -552,19 +563,126 @@
     }
     if (wasPlaying && state.tracks.length) startPlayback();
     syncMediaSession();
-    finishLoad("Pronto · " + incoming.length + " arquivo" + (incoming.length > 1 ? "s" : "") + (state.songId && !saveFail ? " · salvo na biblioteca" : ""));
+    finishLoad((opts.notice ? opts.notice + " · " : "") + "Pronto · " + incoming.length + " arquivo" + (incoming.length > 1 ? "s" : "") + (state.songId && !saveFail ? " · salvo na biblioteca" : ""), opts.notice ? 4500 : 0);
+  }
+
+  /* ---------- importar .zip ---------- */
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  function stemSig(items) { return items.map((x) => x.name + ":" + x.size).sort().join("|"); }
+  async function importZips(zips, rest) {
+    state.loading = true;
+    let step = 0, totalSteps = 0, doneBytes = 0, totalBytes = 0;
+    const progress = (label) => {
+      loadToken++;
+      $("load").hidden = false;
+      drop.classList.add("busy");
+      $("loadText").textContent = "Abrindo zip… " + Math.min(step + 1, totalSteps || 1) + "/" + (totalSteps || "?") + (label ? " · " + label : "");
+      $("loadFill").style.width = (totalBytes ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 0) + "%";
+    };
+    const order = []; // ids das músicas, na ordem dos zips
+    let added = 0, dups = 0;
+    try {
+      loadToken++;
+      $("load").hidden = false;
+      drop.classList.add("busy");
+      $("loadText").textContent = "Abrindo zip…";
+      await new Promise((r) => requestAnimationFrame(r));
+      const plans = [];
+      for (const z of zips) {
+        let entries;
+        try { entries = ZipImport.audioEntries(await ZipImport.readIndex(z)); }
+        catch (err) { showError("Não deu para abrir " + z.name + " (" + (err && err.message ? err.message : err) + ")."); continue; }
+        if (!entries.length) { showError("Nenhum áudio dentro de " + z.name + "."); continue; }
+        for (const g of ZipImport.groupEntries(entries, z.name)) plans.push({ zip: z, g: g });
+      }
+      let existing = [];
+      try { existing = await Lib.listSongs(); } catch (e) {}
+      const seen = new Set();
+      for (const pl of plans) {
+        const sig = stemSig(pl.g.items.map((en) => ({ name: en.base, size: en.usize })));
+        const same = existing.find((s) => (s.zipPath || "") === pl.g.path && stemSig((s.stems || []).map((x) => ({ name: x.fileName, size: x.size }))) === sig);
+        if (same) { pl.existing = same.id; dups++; order.push(same.id); continue; }
+        const key = pl.g.path + "||" + sig;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        pl.songId = Lib.uid();
+        order.push(pl.songId);
+        totalSteps += pl.g.items.length;
+        totalBytes += pl.g.items.reduce((s, en) => s + en.csize, 0);
+      }
+      const base = Date.now();
+      let n = 0;
+      for (const pl of plans) {
+        if (!pl.songId) continue;
+        const g = pl.g;
+        const stems = [];
+        let bytes = 0, duration = 0;
+        try {
+          for (let i = 0; i < g.items.length; i++) {
+            const en = g.items[i];
+            progress((g.track || "") + " · " + en.base);
+            await new Promise((r) => requestAnimationFrame(r));
+            const blob = await ZipImport.extract(pl.zip, en, (b) => { doneBytes += b; });
+            const id = Lib.uid();
+            await Lib.putFile(id, pl.songId, blob);
+            const dur = await ZipImport.quickDuration(blob, en.base);
+            const dot = en.base.lastIndexOf(".");
+            stems.push({
+              id: id, name: dot > 0 ? en.base.slice(0, dot) : en.base, fileName: en.base, size: blob.size, type: blob.type || "",
+              color: PALETTE[i % PALETTE.length], volume: 1, mute: false, solo: false, duration: dur
+            });
+            bytes += blob.size;
+            if (dur > duration) duration = dur;
+            step++;
+          }
+          await Lib.putSong({
+            id: pl.songId, name: g.track || "Sem nome", artist: g.artist || "", album: g.album || "", zipPath: g.path,
+            created: base, updated: base, opened: base - n, rate: 1, semi: 0, duration: duration, bytes: bytes, stems: stems
+          });
+          n++; added++;
+        } catch (err) {
+          await Lib.deleteSong(pl.songId).catch(() => {});
+          const i = order.indexOf(pl.songId);
+          if (i >= 0) order.splice(i, 1);
+          const msg = err && err.message ? err.message : String(err);
+          showError((err && err.name === "QuotaExceededError") || /quota|space|full/i.test(msg)
+            ? "Sem espaço no aparelho para guardar “" + g.track + "”. Apague músicas antigas no menu ☰ e tente de novo (" + added + " música(s) já ficaram salvas)."
+            : "Não deu para importar “" + g.track + "” (" + msg + ").");
+          break;
+        }
+      }
+    } catch (err) {
+      showError("Erro ao abrir o zip: " + (err && err.message ? err.message : err));
+    }
+    Lib.persist();
+    state.loading = false;
+    refreshDrawer();
+    let notice = "";
+    if (added) notice = plural(added, "música adicionada", "músicas adicionadas") + " à biblioteca";
+    if (dups) notice += (notice ? " · " : "") + (added ? plural(dups, "já estava", "já estavam") + " na biblioteca" : (dups === 1 ? "Essa música já estava na biblioteca" : "As " + dups + " músicas já estavam na biblioteca"));
+    if (rest.length) {
+      setLoad(false);
+      await addFiles(rest, { notice: notice });
+      return;
+    }
+    if (order.length) await openSong(order[0], notice, 4500);
+    else setLoad(false);
   }
 
   /* ---------- biblioteca ---------- */
   function detachSong() {
     state.songId = null;
     state.songName = "";
+    state.songExtra = {};
     updateSongBar();
   }
   function songMeta() {
     return {
       id: state.songId,
       name: state.songName || "Sem nome",
+      artist: state.songExtra.artist || "",
+      album: state.songExtra.album || "",
+      zipPath: state.songExtra.zipPath || "",
       created: state.songCreated || Date.now(),
       updated: Date.now(),
       opened: Date.now(),
@@ -623,7 +741,7 @@
     syncMediaSession();
   }
 
-  async function openSong(id, note) {
+  async function openSong(id, note, hold) {
     if (state.loading) return;
     showError("");
     ensureCtx();
@@ -635,6 +753,7 @@
     state.songId = song.id;
     state.songName = song.name;
     state.songCreated = song.created;
+    state.songExtra = { artist: song.artist || "", album: song.album || "", zipPath: song.zipPath || "" };
     const total = song.stems.length;
     setLoad(true, 0, total, song.stems[0] ? song.stems[0].name : "");
     await new Promise((r) => requestAnimationFrame(r));
@@ -664,7 +783,7 @@
     }
     if (state.tracks.length) saveSong(true);
     syncMediaSession();
-    finishLoad((note ? note + " · " : "") + "Aberta: " + song.name);
+    finishLoad((note ? note + " · " : "") + "Aberta: " + song.name, hold);
   }
 
   function drawerOpen() { return document.body.classList.contains("drawer-open"); }
@@ -697,7 +816,7 @@
       return;
     }
     if (!songs.length) {
-      box.innerHTML = '<p class="empty">Nenhuma música salva ainda. Toda vez que você envia stems, elas ficam guardadas aqui, só neste aparelho.</p>';
+      box.innerHTML = '<p class="empty">Nenhuma música salva ainda. Toda vez que você envia stems (ou um .zip), elas ficam guardadas aqui, só neste aparelho.</p>';
     } else {
       box.innerHTML = "";
       for (const s of songs) {
@@ -707,7 +826,8 @@
         row.innerHTML =
           '<button class="song-open" title="Abrir">' + FOLDER_SVG +
             '<span class="song-text"><span class="song-name">' + esc(s.name) + '</span>' +
-            '<small>' + s.stems.length + ' stem' + (s.stems.length > 1 ? 's' : '') + ' · ' + fmtShort(s.duration) + ' · ' + fmtBytes(s.bytes) + '</small>' +
+            (s.artist || s.album ? '<small class="song-sub">' + esc([s.artist, s.album].filter(Boolean).join(" · ")) + '</small>' : '') +
+            '<small>' + s.stems.length + ' stem' + (s.stems.length > 1 ? 's' : '') + ' · ' + (s.duration ? fmtShort(s.duration) + ' · ' : '') + fmtBytes(s.bytes) + '</small>' +
             '<small class="song-stems">' + esc(names) + '</small></span>' +
           '</button>' +
           '<button class="icon sm ren" title="Renomear" aria-label="Renomear">' + PEN_SVG + '</button>' +
@@ -782,8 +902,8 @@
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: state.songName || (state.tracks[0] ? state.tracks[0].name : "Stem Sync"),
-        artist: "Stem Sync",
-        album: state.tracks.length + " stems",
+        artist: state.songExtra.artist || "Stem Sync",
+        album: state.songExtra.album || (state.tracks.length + " stems"),
         artwork: ICON ? [{ src: ICON, sizes: "192x192", type: "image/png" }] : []
       });
       navigator.mediaSession.playbackState = playing() ? "playing" : "paused";
